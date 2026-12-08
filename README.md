@@ -17,8 +17,9 @@ Website: [machen.polsys.net](https://machen.polsys.net)
 
 - **Events:** shows the events of your Google calendars for today, or for up to two weeks ahead. Click the EVENTS heading to switch between today, 2 days, 3 days and a week.
 - **Tasks:** shows your open tasks from Google Tasks, grouped by list and sorted by due date. Overdue tasks are marked in red, and subtasks appear under their task. You can fold a list or a task's subtasks away. Click the TASKS heading to switch between all tasks, those with a due date, and those due today (overdue ones included).
-- **Editing:** add, edit and delete events and tasks, including subtasks, and create task lists. You can move an event to another calendar, and a task with its subtasks to another list. For repeating events, you choose whether a change applies to one event or to all of them.
-- **Completing tasks:** click the circle next to a task to mark it as done. For a few seconds afterwards you can undo it.
+- **Your own order:** set **Settings → General → Sort tasks by** to **My order** to show tasks in the order you gave them, and drag a task up or down to move it. Google Tasks shows the same order under **My order**. Subtasks move within their task.
+- **Editing:** add, edit and delete events and tasks, including subtasks, and create task lists. You can move an event to another calendar, and a task with its subtasks to another list. For repeating events, you choose whether a change applies to one event or to all of them. Notes can have several lines and paragraphs, and their links can be clicked. When you close the panel, it goes back to the list, unless an editor has changes you haven't saved.
+- **Completing tasks:** click the circle next to a task to mark it as done. For a few seconds afterwards you can undo it. To see completed tasks, turn on **Settings → Sources → Show completed tasks**: each list then gets a folded **Completed** row, where clicking a task's circle opens it again. The same section has a button that deletes all completed tasks of the lists you show, for good.
 - **Several accounts:** connect more than one Google account, for example a personal and a work account. Their events and tasks appear together in one list.
 - **Video calls:** events with a Google Meet, Zoom, Teams, Webex or similar link get a **Join** button, in the list and in their notification. In the list, it's greyed out until 5 minutes before the start, but can be clicked at any time.
 - **Notifications:** machen shows the reminders you've set in Google Calendar as Mac notifications, unless it shows only tasks.
@@ -26,7 +27,7 @@ Website: [machen.polsys.net](https://machen.polsys.net)
 - **Your choice:** show events, tasks or both, pick which accounts, calendars and task lists to show and in what order, the colour of each task list, text sizes, spacing, the height of the panel, and the menu bar icon.
 
 <p align="center">
-  <img src="docs/screenshots/settings-general.png" width="220" alt="Settings, General: days of events, multi-day events, task filter, launch at login and notifications">
+  <img src="docs/screenshots/settings-general.png" width="220" alt="Settings, General: days of events, multi-day events, task filter and order, launch at login and notifications">
   <img src="docs/screenshots/settings-sources.png" width="220" alt="Settings, Sources: two Google accounts, then calendars and task lists with switches, drag handles and list colours">
   <img src="docs/screenshots/settings-styling.png" width="220" alt="Settings, Styling: menu bar icon, text sizes, panel height and spacing">
 </p>
@@ -54,7 +55,7 @@ You need a Mac with Apple silicon (M1 or later) running macOS 14 (Sonoma) or lat
 
 1. Download `machen-<version>.dmg` from the [latest release](https://github.com/bernorieder/machen/releases/latest).
 2. Open it and drag **machen** into your **Applications** folder.
-3. Open machen from Applications. Its icon appears in the menu bar; it's a calendar until you pick another one.
+3. Open machen from Applications. Its icon appears in the menu bar: a raised fist, until you pick another one in Settings.
 4. Click the icon, then **Sign in with Google**. Your browser opens: choose your account and allow access to your calendars and tasks. Then click the menu bar icon again.
 
 With [Homebrew](https://brew.sh), instead of steps 1 and 2, run this in Terminal:

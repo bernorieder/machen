@@ -15,6 +15,11 @@ struct PendingChange: Codable, Identifiable, Equatable {
         case deleteTask(TaskDraft)
         /// A new list, shown under its local `remoteID` until Google gives it one.
         case createTaskList(TaskListInfo)
+        /// A task dragged into place among the tasks of its list with the same parent: just after
+        /// `previousID`, or first when that's nil.
+        case reorderTask(taskID: String, listID: String, parentID: String?, previousID: String?, title: String)
+        /// Completed tasks deleted for good (Settings → Sources), from any of the account's lists.
+        case deleteCompleted(tasks: [TaskItem])
     }
 
     var id = UUID()
@@ -56,6 +61,10 @@ struct PendingChange: Codable, Identifiable, Equatable {
             return tasks.contains { mentions($0.taskID) || mentions($0.listID) }
         case .deleteTask(let d):
             return mentions(d.taskID) || mentions(d.homeListID)
+        case .reorderTask(let taskID, let listID, let parentID, let previousID, _):
+            return mentions(taskID) || mentions(listID) || mentions(parentID) || mentions(previousID)
+        case .deleteCompleted(let tasks):
+            return tasks.contains { mentions($0.taskID) || mentions($0.listID) }
         }
     }
 
@@ -67,6 +76,8 @@ struct PendingChange: Codable, Identifiable, Equatable {
         case .createTask(let d, _), .updateTask(let d, _), .deleteTask(let d): title = d.title
         case .setCompleted(_, let tasks): title = tasks.first?.title ?? ""
         case .createTaskList(let list): title = list.title
+        case .reorderTask(_, _, _, _, let taskTitle): title = taskTitle
+        case .deleteCompleted: title = "Completed tasks"
         }
         return title.isEmpty ? "(No title)" : title
     }
@@ -88,6 +99,11 @@ struct PendingChange: Codable, Identifiable, Equatable {
             kind = .deleteTask(d.resolved(ids))
         case .createTaskList(let list):
             kind = .createTaskList(list.resolved(ids))
+        case .reorderTask(let taskID, let listID, let parentID, let previousID, let title):
+            kind = .reorderTask(taskID: ids(taskID), listID: ids(listID), parentID: parentID.map { ids($0) },
+                                previousID: previousID.map { ids($0) }, title: title)
+        case .deleteCompleted(let tasks):
+            kind = .deleteCompleted(tasks: tasks.map { $0.resolved(ids) })
         }
         return PendingChange(id: id, accountID: accountID, kind: kind)
     }
@@ -135,7 +151,8 @@ struct PendingChange: Codable, Identifiable, Equatable {
                 guard t.listID == d.homeListID else { return t }
                 if t.taskID == taskID {
                     return TaskItem(taskID: taskID, listID: d.listID, accountID: t.accountID, title: d.title, notes: d.notes,
-                                    due: d.hasDue ? d.due.startOfDay : nil, position: t.position, parentID: t.parentID)
+                                    due: d.hasDue ? d.due.startOfDay : nil, position: t.position, parentID: t.parentID,
+                                    completed: t.completed)
                 }
                 // Subtasks move with their task
                 return t.parentID == taskID ? t.moved(to: d.listID) : t
@@ -143,10 +160,41 @@ struct PendingChange: Codable, Identifiable, Equatable {
         case .setCompleted(let done, let changed):
             let ids = Set(changed.map(\.id))
             let others = tasks.filter { !ids.contains($0.id) }
-            return done ? others : others + changed
+            return done ? others : others + changed.map { t in
+                var open = t
+                open.completed = nil
+                return open
+            }
         case .deleteTask(let d):
             guard let taskID = d.taskID else { return tasks }
             return tasks.filter { !($0.listID == d.homeListID && ($0.taskID == taskID || $0.parentID == taskID)) }
+        case .reorderTask(let taskID, let listID, _, let previousID, _):
+            return TaskItem.reordered(tasks, moving: taskID, in: listID, after: previousID)
+        default:
+            return tasks
+        }
+    }
+
+    /// The same for completed tasks, which the store keeps apart from the open ones.
+    func apply(toCompleted tasks: [TaskItem]) -> [TaskItem] {
+        switch kind {
+        case .setCompleted(let done, let changed):
+            let ids = Set(changed.map(\.id))
+            guard done else { return tasks.filter { !ids.contains($0.id) } }
+            // Those Google has completed already keep the time it gives
+            let present = Set(tasks.map(\.id))
+            let now = Date()
+            return changed.filter { !present.contains($0.id) }.map { t in
+                var done = t
+                done.completed = now
+                done.isSubtask = false
+                return done
+            } + tasks
+        case .updateTask, .deleteTask:
+            return apply(to: tasks)
+        case .deleteCompleted(let deleted):
+            let ids = Set(deleted.map(\.id))
+            return tasks.filter { !ids.contains($0.id) }
         default:
             return tasks
         }
@@ -175,6 +223,7 @@ struct PendingChange: Codable, Identifiable, Equatable {
         case .createTask(_, let localID): task.taskID == localID
         case .updateTask(let d, let subtaskIDs): task.taskID == d.taskID || subtaskIDs.contains(task.taskID)
         case .setCompleted(false, let tasks): tasks.contains { $0.id == task.id }
+        case .reorderTask(let taskID, let listID, _, _, _): task.taskID == taskID && task.listID == listID
         default: false
         }
     }
@@ -299,12 +348,12 @@ extension TaskDraft {
 extension TaskItem {
     func resolved(_ ids: IDMap) -> TaskItem {
         TaskItem(taskID: ids(taskID), listID: ids(listID), accountID: accountID, title: title, notes: notes, due: due,
-                 position: position, parentID: parentID.map { ids($0) }, isSubtask: isSubtask)
+                 position: position, parentID: parentID.map { ids($0) }, isSubtask: isSubtask, completed: completed)
     }
 
     func moved(to listID: String) -> TaskItem {
         TaskItem(taskID: taskID, listID: listID, accountID: accountID, title: title, notes: notes, due: due,
-                 position: position, parentID: parentID, isSubtask: isSubtask)
+                 position: position, parentID: parentID, isSubtask: isSubtask, completed: completed)
     }
 }
 

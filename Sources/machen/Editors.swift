@@ -47,6 +47,135 @@ extension View {
     }
 }
 
+/// Notes over several lines and paragraphs, left-aligned, with web and mail links that open on a
+/// click. It grows with its text up to a limit, then scrolls.
+struct NotesField: View {
+    @Binding var text: String
+    @ViewState private var height: CGFloat = 0
+
+    var body: some View {
+        NotesTextView(text: $text, height: $height)
+            .frame(height: min(max(height, Layout.Notes.minHeight), Layout.Notes.maxHeight))
+            .overlay(alignment: .topLeading) {
+                if text.isEmpty {
+                    Text("Notes")
+                        .foregroundStyle(.tertiary)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
+    }
+}
+
+/// From AppKit: SwiftUI's text fields give Return to the Save button and don't open links.
+struct NotesTextView: NSViewRepresentable {
+    @Binding var text: String
+    /// The height its text needs, for `NotesField` to size it.
+    @Binding var height: CGFloat
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = LayoutReportingScrollView()
+        scroll.drawsBackground = false
+        scroll.borderType = .noBorder
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        let textView = NSTextView()
+        textView.isRichText = false
+        textView.importsGraphics = false
+        textView.allowsUndo = true
+        textView.drawsBackground = false
+        textView.font = .systemFont(ofSize: NSFont.systemFontSize)
+        textView.textColor = .labelColor
+        textView.textContainerInset = .zero
+        textView.textContainer?.lineFragmentPadding = 0
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = false
+        textView.autoresizingMask = [.width]
+        textView.textContainer?.widthTracksTextView = true
+        textView.setAccessibilityLabel("Notes")
+        textView.string = text
+        textView.delegate = context.coordinator
+        scroll.documentView = textView
+        scroll.onLayout = { [weak coordinator = context.coordinator] in coordinator?.measure() }
+        context.coordinator.textView = textView
+        context.coordinator.linkify()
+        return scroll
+    }
+
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        context.coordinator.parent = self
+        guard let textView = context.coordinator.textView, textView.string != text else { return }
+        textView.string = text
+        context.coordinator.linkify()
+        context.coordinator.measure()
+    }
+
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var parent: NotesTextView
+        weak var textView: NSTextView?
+        private static let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
+
+        init(_ parent: NotesTextView) { self.parent = parent }
+
+        func textDidChange(_ notification: Notification) {
+            guard let textView else { return }
+            parent.text = textView.string
+            linkify()
+            measure()
+        }
+
+        /// Tab moves on to the next field, as in the rest of the form, instead of typing a tab.
+        func textView(_ textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+            switch selector {
+            case #selector(NSResponder.insertTab(_:)):
+                textView.window?.selectNextKeyView(nil)
+            case #selector(NSResponder.insertBacktab(_:)):
+                textView.window?.selectPreviousKeyView(nil)
+            default:
+                return false
+            }
+            return true
+        }
+
+        /// Marks the web and mail addresses in the text as links (the text itself stays plain).
+        func linkify() {
+            guard let textView, let storage = textView.textStorage else { return }
+            let all = NSRange(location: 0, length: storage.length)
+            storage.beginEditing()
+            storage.removeAttribute(.link, range: all)
+            for match in Self.detector?.matches(in: storage.string, range: all) ?? [] {
+                if let url = match.url { storage.addAttribute(.link, value: url, range: match.range) }
+            }
+            storage.endEditing()
+            // Typing right after a link doesn't extend it
+            textView.typingAttributes.removeValue(forKey: .link)
+        }
+
+        /// Reports the height the text needs at the current width.
+        func measure() {
+            guard let textView, let container = textView.textContainer, let layout = textView.layoutManager else { return }
+            layout.ensureLayout(for: container)
+            let needed = ceil(layout.usedRect(for: container).height)
+            // Not during a view update
+            DispatchQueue.main.async { [self] in
+                if abs(parent.height - needed) > 0.5 { parent.height = needed }
+            }
+        }
+    }
+
+    /// Tells when its width may have changed, which changes how high the text is.
+    final class LayoutReportingScrollView: NSScrollView {
+        var onLayout: (() -> Void)?
+
+        override func layout() {
+            super.layout()
+            onLayout?()
+        }
+    }
+}
+
 /// Inline confirmation (alerts and dialogs tend to dismiss menu bar windows). Give it an `.id`
 /// that changes with what it deletes, so a pending confirmation doesn't carry over.
 struct DeleteRow: View {
@@ -96,10 +225,12 @@ struct EventEditor: View {
     @ViewState private var error: String?
     /// For an occurrence of a recurring event: change just it, or the whole series.
     @ViewState private var scope = EditScope.thisEvent
+    private let original: EventDraft
     let onClose: () -> Void
 
     init(draft: EventDraft, onClose: @escaping () -> Void) {
         _draft = ViewState(wrappedValue: draft)
+        original = draft
         self.onClose = onClose
     }
 
@@ -156,8 +287,7 @@ struct EventEditor: View {
                 }
                 Section {
                     TextField("Location", text: $draft.location, prompt: Text("Optional"))
-                    TextField("Notes", text: $draft.notes, prompt: Text("Optional"), axis: .vertical)
-                        .lineLimit(3...6)
+                    NotesField(text: $draft.notes)
                 }
                 if let error {
                     Text(error).foregroundStyle(.red).font(.caption)
@@ -173,6 +303,7 @@ struct EventEditor: View {
             }
             .formStyle(.grouped)
         }
+        .preference(key: UnsavedChangesKey.self, value: draft != original)
         .onChange(of: scope) { _, newScope in
             // A single occurrence can't change calendar, so undo a pending move
             if newScope == .thisEvent, let original = draft.originalCalendarID {
@@ -281,6 +412,7 @@ struct TaskListEditor: View {
             }
             .formStyle(.grouped)
         }
+        .preference(key: UnsavedChangesKey.self, value: !trimmedTitle.isEmpty)
     }
 
     private func save() {
@@ -365,8 +497,7 @@ struct TaskEditor: View {
                     }
                 }
                 Section {
-                    TextField("Notes", text: $draft.notes, prompt: Text("Optional"), axis: .vertical)
-                        .lineLimit(3...6)
+                    NotesField(text: $draft.notes)
                 }
                 if let error {
                     Text(error).foregroundStyle(.red).font(.caption)
@@ -389,6 +520,7 @@ struct TaskEditor: View {
             }
             .formStyle(.grouped)
         }
+        .preference(key: UnsavedChangesKey.self, value: draft != original)
     }
 
     private func save() {

@@ -82,5 +82,11 @@
     "factors": { "small": 0.9, "medium": 1, "large": 1.15, "extraLarge": 1.3 }
   },
 
-  "menuBar": { "fistHeight": 14 }
+  "menuBar": { "fistHeight": 14 },
+
+  "notes": {
+    "_about": "The notes field in the event and task editors: it grows with its text from minHeight to maxHeight, then scrolls.",
+    "minHeight": 54,
+    "maxHeight": 220
+  }
 }

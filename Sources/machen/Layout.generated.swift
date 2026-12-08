@@ -39,6 +39,10 @@ enum Layout {
     enum MenuBar {
         static let fistHeight: CGFloat = 14.0
     }
+    enum Notes {
+        static let maxHeight: CGFloat = 220.0
+        static let minHeight: CGFloat = 54.0
+    }
     enum Popover {
         enum Height {
             static let extraTall: CGFloat = 820.0

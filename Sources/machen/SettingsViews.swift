@@ -102,6 +102,8 @@ struct SettingsView: View {
     @ViewState private var launchStatus = SMAppService.Status.notRegistered
     @ViewState private var launchError: String?
     @ViewState private var signInError: String?
+    @ViewState private var deletingCompleted = false
+    @ViewState private var deleteCompletedError: String?
     let onClose: () -> Void
 
     init(panel: SettingsPanel = .general, onClose: @escaping () -> Void) {
@@ -145,6 +147,8 @@ struct SettingsView: View {
             }
         }
         .onAppear { launchStatus = SMAppService.mainApp.status }
+        // Signing in happens in the browser, which closes the panel: come back to it here
+        .preference(key: UnsavedChangesKey.self, value: auth.isSigningIn)
     }
 
     private func setLaunchAtLogin(_ on: Bool) {
@@ -194,6 +198,14 @@ struct SettingsView: View {
                 }
                 Picker("Tasks", selection: $store.taskFilter) {
                     ForEach(TaskFilter.allCases) { Text($0.label).tag($0) }
+                }
+                Picker("Sort tasks by", selection: $store.taskSort) {
+                    ForEach(TaskSort.allCases) { Text($0.label).tag($0) }
+                }
+                if store.taskSort == .myOrder {
+                    Text("Drag tasks in the list to reorder them. Google Tasks shows the same order under My order.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
             }
             Section("App") {
@@ -366,9 +378,47 @@ struct SettingsView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+                Section {
+                    Toggle("Show completed tasks", isOn: $store.showsCompletedTasks)
+                    if store.showsCompletedTasks {
+                        let count = store.deletableCompletedTasks.count
+                        HStack {
+                            DeleteRow(label: count == 1 ? "Delete 1 Completed Task" : "Delete \(count) Completed Tasks",
+                                      prompt: count == 1 ? "Delete it for good?" : "Delete all \(count) for good?",
+                                      disabled: count == 0 || deletingCompleted, onDelete: deleteCompleted)
+                                .id(count)
+                            if deletingCompleted { ProgressView().controlSize(.small) }
+                        }
+                        if let deleteCompletedError {
+                            Text(deleteCompletedError)
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                                .textSelection(.enabled)
+                        }
+                    }
+                } footer: {
+                    Text(store.showsCompletedTasks
+                         ? "They show under each list's open tasks. Deleting them removes the completed tasks of the lists above from Google Tasks too, and can't be undone."
+                         : "Shows them under each list's open tasks, with a button here to delete them.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
         }
         .formStyle(.grouped)
+    }
+
+    private func deleteCompleted() {
+        deletingCompleted = true
+        deleteCompletedError = nil
+        Task {
+            do {
+                try await store.deleteCompletedTasks()
+            } catch {
+                deleteCompletedError = error.localizedDescription
+            }
+            deletingCompleted = false
+        }
     }
 
     // MARK: Styling: menu bar icon, text sizes and spacing

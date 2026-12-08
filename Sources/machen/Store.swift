@@ -45,6 +45,11 @@ struct TaskGroup: Identifiable {
     let isCollapsed: Bool
     /// Parent task id → number of its subtasks in `tasks`.
     let subtaskCounts: [String: Int]
+    /// Its completed tasks that pass the filter, most recently completed first, while Settings
+    /// shows completed tasks.
+    let completed: [TaskItem]
+    /// Whether the completed tasks are showing, rather than just their count.
+    let completedShown: Bool
 
     var id: String { list.id }
 }
@@ -126,7 +131,10 @@ final class Store: ObservableObject {
     /// Events from `day` for `loadedDays` days, of the calendars shown when they were loaded.
     @Published private(set) var events: [CalendarEvent] = []
     @Published private var fetchedTaskLists: [TaskListInfo] = []
+    /// Open tasks, each parent followed by its subtasks (see `TaskItem.arranged`).
     @Published private(set) var tasks: [TaskItem] = []
+    /// Completed tasks, most recently completed first, while `showsCompletedTasks` is on.
+    @Published private(set) var completedTasks: [TaskItem] = []
     @Published private(set) var isLoading = false
     @Published private(set) var lastSync: Date?
     @Published var errorMessage: String?
@@ -171,6 +179,25 @@ final class Store: ObservableObject {
         didSet { UserDefaults.standard.set(taskFilter.rawValue, forKey: "taskFilter") }
     }
 
+    @Published var taskSort: TaskSort {
+        didSet { UserDefaults.standard.set(taskSort.rawValue, forKey: "taskSort") }
+    }
+
+    /// Completed tasks are loaded and shown under each list's open ones (Settings → Sources).
+    @Published var showsCompletedTasks: Bool {
+        didSet {
+            guard showsCompletedTasks != oldValue else { return }
+            UserDefaults.standard.set(showsCompletedTasks, forKey: "showsCompletedTasks")
+            if showsCompletedTasks {
+                Task { await refreshTasks() }
+            } else {
+                tasksVersion += 1
+                completedTasks = []
+                saveCache()
+            }
+        }
+    }
+
     @Published var menuBarIcon: String {
         didSet { UserDefaults.standard.set(menuBarIcon, forKey: "menuBarIcon") }
     }
@@ -204,7 +231,8 @@ final class Store: ObservableObject {
         didSet { UserDefaults.standard.set(customOrder, forKey: "customOrder") }
     }
 
-    /// Collapsed task lists (`listKey`) and parents with hidden subtasks (`taskKey`).
+    /// Collapsed task lists (`listKey`) and parents with hidden subtasks (`taskKey`), and lists
+    /// whose completed tasks are showing (`completedKey`; those are hidden unless listed here).
     @Published private var collapsed: Set<String> {
         didSet { UserDefaults.standard.set(Array(collapsed), forKey: "collapsed") }
     }
@@ -267,8 +295,10 @@ final class Store: ObservableObject {
         nameTextSize = UserDefaults.standard.string(forKey: "nameTextSize").flatMap(TextSize.init) ?? .medium
         detailTextSize = UserDefaults.standard.string(forKey: "detailTextSize").flatMap(TextSize.init) ?? .medium
         taskFilter = UserDefaults.standard.string(forKey: "taskFilter").flatMap(TaskFilter.init) ?? .all
+        taskSort = UserDefaults.standard.string(forKey: "taskSort").flatMap(TaskSort.init) ?? .dueDate
+        showsCompletedTasks = UserDefaults.standard.bool(forKey: "showsCompletedTasks")
         shownItems = UserDefaults.standard.string(forKey: "shownItems").flatMap(ShownItems.init) ?? .both
-        menuBarIcon = UserDefaults.standard.string(forKey: "menuBarIcon") ?? "calendar"
+        menuBarIcon = UserDefaults.standard.string(forKey: "menuBarIcon") ?? MenuBarIcon.fist
         multiDayMode = UserDefaults.standard.string(forKey: "multiDayMode").flatMap(MultiDayMode.init) ?? .everyDay
         notificationsEnabled = UserDefaults.standard.object(forKey: "notificationsEnabled") as? Bool ?? true
         let savedDays = UserDefaults.standard.integer(forKey: "eventDays")
@@ -400,9 +430,13 @@ final class Store: ObservableObject {
         // Every Google account has a "My Tasks", for example
         let titleCounts = Dictionary(grouping: lists, by: \.title).mapValues(\.count)
         return lists.compactMap { list in
+            // Kept arranged by due date
             let inList = tasks.filter { $0.listID == list.id }
-            let items = taskFilter == .all ? inList : TaskItem.filtered(inList) { taskFilter.includes($0, today: day) }
-            guard !items.isEmpty else { return nil }
+            let sorted = taskSort == .dueDate ? inList : TaskItem.arranged(inList, by: taskSort)
+            let items = taskFilter == .all ? sorted : TaskItem.filtered(sorted) { taskFilter.includes($0, today: day) }
+            let done = !showsCompletedTasks ? []
+                : completedTasks.filter { $0.listID == list.id && taskFilter.includes($0, today: day) }
+            guard !items.isEmpty || !done.isEmpty else { return nil }
             let listCollapsed = headingsShown && collapsed.contains(Self.listKey(list.id))
             let visible = listCollapsed ? [] : items.filter { task in
                 !(task.isSubtask && collapsed.contains(Self.taskKey(list.id, task.parentID ?? "")))
@@ -411,12 +445,18 @@ final class Store: ObservableObject {
             let title = (titleCounts[list.title] ?? 0) > 1
                 ? "\(list.title) · \(accounts.state(list.accountID)?.shortName ?? "")" : list.title
             return TaskGroup(list: list, title: title, color: color(for: list), tasks: items, visibleTasks: visible,
-                             isCollapsed: listCollapsed, subtaskCounts: counts)
+                             isCollapsed: listCollapsed, subtaskCounts: counts, completed: done,
+                             completedShown: collapsed.contains(Self.completedKey(list.id)))
         }
     }
 
     private static func listKey(_ listID: String) -> String { "list:" + listID }
     private static func taskKey(_ listID: String, _ taskID: String) -> String { "task:" + listID + "/" + taskID }
+    private static func completedKey(_ listID: String) -> String { "done:" + listID }
+
+    func toggleCompletedShown(_ list: TaskListInfo) {
+        collapsed.formSymmetricDifference([Self.completedKey(list.id)])
+    }
 
     func toggleCollapsed(_ list: TaskListInfo) {
         collapsed.formSymmetricDifference([Self.listKey(list.id)])
@@ -736,15 +776,25 @@ final class Store: ObservableObject {
         let version = tasksVersion
         // A list created offline isn't at Google yet
         let shown = taskLists.filter { isShown($0) && !LocalID.isLocal($0.remoteID) }
+        let withCompleted = showsCompletedTasks
         let outcome = await eachAccount { account in
-            try await account.fetchTasks(in: shown.filter { $0.accountID == account.id })
+            try await account.fetchTasks(in: shown.filter { $0.accountID == account.id }, includeCompleted: withCompleted)
         }
         guard version == tasksVersion else { return outcome.results }
         let kept = tasks.filter { isActive($0.accountID) && outcome.values[$0.accountID] == nil }
-        let fresh = outcome.values.flatMap { withPending($0.value, of: $0.key) }
+        let fresh = outcome.values.flatMap { withPending($0.value.filter { $0.completed == nil }, of: $0.key) }
         var seen = Set<String>()
         let merged = TaskItem.arranged((kept + fresh).filter { seen.insert($0.id).inserted })
         if merged != tasks { tasks = merged }
+        if withCompleted {
+            let keptDone = completedTasks.filter { isActive($0.accountID) && outcome.values[$0.accountID] == nil }
+            let freshDone = outcome.values.flatMap {
+                withPending(completed: $0.value.filter { $0.completed != nil }, of: $0.key)
+            }
+            var seenDone = Set<String>()
+            let mergedDone = Self.newestFirst((keptDone + freshDone).filter { seenDone.insert($0.id).inserted })
+            if mergedDone != completedTasks { completedTasks = mergedDone }
+        }
         return outcome.results
     }
 
@@ -773,6 +823,7 @@ final class Store: ObservableObject {
         fetchedTaskLists.removeAll { !ids.contains($0.accountID) }
         events.removeAll { !isActive($0.accountID) }
         tasks.removeAll { !isActive($0.accountID) }
+        completedTasks.removeAll { !isActive($0.accountID) }
         if let completed = recentlyCompleted, !isActive(completed.accountID) { recentlyCompleted = nil }
         // A signed-out account's edits wait until it's signed in again; a removed one's go
         if outbox.contains(where: { !ids.contains($0.accountID) }) {
@@ -794,6 +845,7 @@ final class Store: ObservableObject {
         loadedDays = 0
         fetchedTaskLists = []
         tasks = []
+        completedTasks = []
         lastSync = nil
         lastFullSync = nil
         errorMessage = nil
@@ -995,6 +1047,50 @@ final class Store: ObservableObject {
         try await perform(PendingChange(accountID: list.accountID, kind: .deleteTask(d)))
     }
 
+    /// Reopens a completed task (without its subtasks, as in Google Tasks).
+    func reopen(_ task: TaskItem) async {
+        let task = task.resolved(idMap)
+        guard let list = taskList(task.listID) else { return }
+        do {
+            try await perform(PendingChange(accountID: list.accountID, kind: .setCompleted(false, tasks: [task])))
+        } catch {
+            report(error)
+        }
+    }
+
+    /// Moves a task into another one's place among the tasks shown with it that share its parent
+    /// (drag and drop, in My order): before it when moving up, after it when moving down.
+    /// `shown` is the tasks of one list as the agenda arranges them.
+    func moveTask(_ draggedID: String, onto target: TaskItem, among shown: [TaskItem]) {
+        guard let dragged = shown.first(where: { $0.id == draggedID }), dragged.parentID == target.parentID,
+              let list = taskList(target.listID) else { return }
+        let siblings = shown.filter { $0.parentID == target.parentID }.map(\.taskID)
+        guard let order = CustomOrder.move(dragged.taskID, onto: target.taskID, in: siblings),
+              let index = order.firstIndex(of: dragged.taskID) else { return }
+        let change = PendingChange(accountID: list.accountID, kind: .reorderTask(
+            taskID: dragged.taskID, listID: list.id, parentID: dragged.parentID,
+            previousID: index > 0 ? order[index - 1] : nil, title: dragged.title))
+        Task {
+            do { try await perform(change) } catch { report(error) }
+        }
+    }
+
+    /// The completed tasks Settings offers to delete: those of the shown lists, except ones with
+    /// open subtasks, which Google would delete along with them.
+    var deletableCompletedTasks: [TaskItem] {
+        let shown = Set(taskLists.filter(isShown).map(\.id))
+        let parents = Set(tasks.compactMap { t in t.parentID.map { t.listID + "/" + $0 } })
+        return completedTasks.filter { shown.contains($0.listID) && isActive($0.accountID) && !parents.contains($0.id) }
+    }
+
+    /// Deletes `deletableCompletedTasks` for good, at Google too.
+    func deleteCompletedTasks() async throws {
+        let byAccount = Dictionary(grouping: deletableCompletedTasks, by: \.accountID)
+        for (accountID, doomed) in byAccount.sorted(by: { $0.key < $1.key }) {
+            try await perform(PendingChange(accountID: accountID, kind: .deleteCompleted(tasks: doomed)))
+        }
+    }
+
     /// Whether an edit of the event or task hasn't reached Google yet.
     func isPending(_ event: CalendarEvent) -> Bool { outbox.contains { $0.concerns(event) } }
     func isPending(_ task: TaskItem) -> Bool { outbox.contains { $0.resolved(idMap).concerns(task) } }
@@ -1029,6 +1125,7 @@ final class Store: ObservableObject {
         } else {
             tasksVersion += 1
             tasks = TaskItem.arranged(change.apply(to: tasks))
+            if showsCompletedTasks { completedTasks = Self.newestFirst(change.apply(toCompleted: completedTasks)) }
         }
         saveCache()
     }
@@ -1042,6 +1139,16 @@ final class Store: ObservableObject {
     private func withPending(_ tasks: [TaskItem], of accountID: String) -> [TaskItem] {
         outbox.filter { $0.accountID == accountID && !$0.changesEvents && !$0.changesTaskLists }
             .reduce(tasks) { $1.resolved(idMap).apply(to: $0) }
+    }
+
+    private func withPending(completed tasks: [TaskItem], of accountID: String) -> [TaskItem] {
+        outbox.filter { $0.accountID == accountID && !$0.changesEvents && !$0.changesTaskLists }
+            .reduce(tasks) { $1.resolved(idMap).apply(toCompleted: $0) }
+    }
+
+    /// Completed tasks in the order shown: most recently completed first.
+    private static func newestFirst(_ tasks: [TaskItem]) -> [TaskItem] {
+        tasks.sorted { ($0.completed ?? .distantPast) > ($1.completed ?? .distantPast) }
     }
 
     private func withPending(_ lists: [TaskListInfo], of accountID: String) -> [TaskListInfo] {
@@ -1138,6 +1245,17 @@ final class Store: ObservableObject {
             do { try await account.deleteTask(taskID, in: list) } catch where error.isGone {}
         case .createTaskList(let local):
             adopt(try await account.createTaskList(titled: local.title).remoteID, for: local.remoteID)
+        case .reorderTask(let taskID, let listID, let parentID, let previousID, _):
+            guard let list = taskList(listID) else { throw AccountError.missing }
+            do {
+                try await account.reorderTask(taskID, parentID: parentID, after: previousID, in: list)
+            } catch where error.isGone {}
+        case .deleteCompleted(let tasks):
+            for task in tasks {
+                // Its list may have been deleted meanwhile, with the task
+                guard let list = taskList(task.listID) else { continue }
+                do { try await account.deleteTask(task.taskID, in: list) } catch where error.isGone {}
+            }
         }
     }
 
@@ -1170,6 +1288,7 @@ final class Store: ObservableObject {
         guard newID != oldID else { return }
         idMap.record(newID, for: oldID)
         tasks = TaskItem.arranged(tasks.map { $0.resolved(idMap) })
+        completedTasks = completedTasks.map { $0.resolved(idMap) }
         fetchedTaskLists = fetchedTaskLists.map { $0.resolved(idMap) }
         func renamed(_ key: String) -> String { key.replacingOccurrences(of: oldID, with: newID) }
         if listColors.keys.contains(where: { $0.contains(oldID) }) {
@@ -1198,6 +1317,8 @@ final class Store: ObservableObject {
         var calendars: [CalendarInfo]
         var taskLists: [TaskListInfo]
         var tasks: [TaskItem]
+        /// Missing from caches of machen 1.4 and earlier.
+        var completedTasks: [TaskItem]?
         /// Events from `eventsFrom` for `loadedDays` days; on a later day, those not over yet.
         var events: [CalendarEvent]
         var eventsFrom: Date
@@ -1232,6 +1353,7 @@ final class Store: ObservableObject {
         fetchedCalendars = cache.calendars.filter { ids.contains($0.accountID) }
         fetchedTaskLists = cache.taskLists.filter { ids.contains($0.accountID) }
         tasks = cache.tasks.filter { isActive($0.accountID) }
+        if showsCompletedTasks { completedTasks = (cache.completedTasks ?? []).filter { isActive($0.accountID) } }
         (events, loadedDays) = Self.carriedOver(cache.events.filter { isActive($0.accountID) },
                                                 loadedDays: cache.loadedDays, from: cache.eventsFrom, to: day)
         lastSync = cache.lastSync
@@ -1241,7 +1363,7 @@ final class Store: ObservableObject {
     private func saveCache() {
         guard !accounts.all.isEmpty, let url = Self.cacheURL else { return }
         let cache = Cache(calendars: fetchedCalendars, taskLists: fetchedTaskLists, tasks: tasks,
-                          events: events, eventsFrom: day, loadedDays: loadedDays, lastSync: lastSync)
+                          completedTasks: completedTasks, events: events, eventsFrom: day, loadedDays: loadedDays, lastSync: lastSync)
         // The sync time alone changes every minute; it's not worth a write
         guard cache.withoutSyncTime != lastCacheContent, let data = try? JSONEncoder().encode(cache) else { return }
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -1293,7 +1415,7 @@ extension Store {
     /// Fills the store with sample data for the README screenshots (Support/make-screenshots.sh).
     /// Only compiled into that tool, never into the app.
     func loadSample(calendars: [CalendarInfo], events: [CalendarEvent], taskLists: [TaskListInfo],
-                    tasks: [TaskItem], collapsedLists: [String], lastSync: Date) {
+                    tasks: [TaskItem], completedTasks: [TaskItem] = [], collapsedLists: [String], lastSync: Date) {
         // Setting the number of days may have asked for a load, which the sample accounts can't do
         pendingDaysLoad?.cancel()
         fetchedCalendars = calendars
@@ -1301,6 +1423,7 @@ extension Store {
         self.events = sortedEvents(events)
         loadedDays = Self.eventDayRange.upperBound
         self.tasks = tasks
+        self.completedTasks = Self.newestFirst(completedTasks)
         collapsed = Set(collapsedLists.map(Self.listKey))
         self.lastSync = lastSync
     }

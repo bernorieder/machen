@@ -97,13 +97,13 @@ import AppKit
         return lists
     }
 
-    func fetchTasks(in lists: [TaskListInfo]) async throws -> [TaskItem] {
+    func fetchTasks(in lists: [TaskListInfo], includeCompleted: Bool) async throws -> [TaskItem] {
         if offline { throw URLError(.notConnectedToInternet) }
         let ids = Set(lists.map(\.id))
         if let missing = lists.first(where: { !self.lists.contains($0) }) {
             throw APIError(status: 404, message: "No list \(missing.remoteID)")
         }
-        return tasks.filter { ids.contains($0.listID) }
+        return tasks.filter { ids.contains($0.listID) && (includeCompleted || $0.completed == nil) }
     }
 
     func save(_ d: EventDraft, in calendar: CalendarInfo, home: CalendarInfo, scope: EditScope) async throws {
@@ -160,12 +160,33 @@ import AppKit
 
     func setCompleted(_ completed: Bool, taskIDs: [String], in list: TaskListInfo) async throws {
         try reach("\(completed ? "complete" : "reopen") \(taskIDs.joined(separator: ","))")
-        if completed { tasks.removeAll { taskIDs.contains($0.taskID) } }
+        tasks = tasks.map { t in
+            guard taskIDs.contains(t.taskID) else { return t }
+            var changed = t
+            changed.completed = completed ? Date() : nil
+            return changed
+        }
     }
 
     func deleteTask(_ taskID: String, in list: TaskListInfo) async throws {
         try reach("delete task \(taskID)")
         tasks.removeAll { $0.taskID == taskID || $0.parentID == taskID }
+    }
+
+    /// Renumbers the task's siblings, as Google gives them new positions.
+    func reorderTask(_ taskID: String, parentID: String?, after previousID: String?, in list: TaskListInfo) async throws {
+        try reach("reorder \(taskID) after \(previousID ?? "nothing")")
+        let isSibling = { (t: TaskItem) in t.listID == list.id && t.parentID == parentID }
+        var order = tasks.filter(isSibling).sorted { $0.position < $1.position }.map(\.taskID)
+        guard order.contains(taskID) else { throw APIError(status: 404, message: "Not found") }
+        order.removeAll { $0 == taskID }
+        order.insert(taskID, at: previousID.flatMap { order.firstIndex(of: $0) }.map { $0 + 1 } ?? 0)
+        tasks = tasks.map { t in
+            guard isSibling(t), let index = order.firstIndex(of: t.taskID) else { return t }
+            var moved = t
+            moved.position = String(format: "g%03d", index)
+            return moved
+        }
     }
 }
 
@@ -263,7 +284,8 @@ import AppKit
     check(realPack?.listID == realTrip?.id, "its task is in it")
     check(fake.tasks.contains { $0.title == "Socks" && $0.parentID == realPack?.taskID }, "with its subtask under it")
     check(fake.tasks.contains { $0.title == "Renew passport soon" }, "the edit arrived")
-    check(!fake.tasks.contains { $0.taskID == "t2" } && fake.tasks.contains { $0.taskID == "t4" },
+    check(fake.tasks.contains { $0.taskID == "t2" && $0.completed != nil }
+          && fake.tasks.contains { $0.taskID == "t4" && $0.completed == nil },
           "one task is completed, the undone one isn't")
     check(fake.tasks.contains { $0.title == "Groceries" && $0.listID == todo.id }
           && fake.tasks.contains { $0.taskID == "t3a" && $0.listID == todo.id }, "the moved task and its subtask arrived")
@@ -383,6 +405,109 @@ import AppKit
     check(shown(.dueToday) == ["late", "now", "undated", "undated/now"],
           "due today keeps today's and overdue tasks (\(shown(.dueToday).joined(separator: ", ")))")
     check(TaskFilter.dueToday.next == .all, "the Tasks heading cycles back to all after due today")
+    var doneYesterday = item("done late", due: -1), doneToday = item("done now", due: 0)
+    doneYesterday.completed = Date()
+    doneToday.completed = Date()
+    check(!TaskFilter.dueToday.includes(doneYesterday, today: today) && TaskFilter.dueToday.includes(doneToday, today: today),
+          "of completed tasks, due today keeps only those due today")
+
+    print("Completed tasks")
+    func todoGroup() -> TaskGroup? { store.taskGroups.first { $0.list.id == todo.id } }
+    check(store.completedTasks.isEmpty && todoGroup()?.completed.isEmpty == true, "aren't loaded or shown while off")
+    store.showsCompletedTasks = true
+    await settle { !store.completedTasks.isEmpty }
+    check(store.completedTasks.contains { $0.taskID == "t2" }, "turning them on loads them")
+    check(!store.tasks.contains { $0.completed != nil }, "the open tasks stay apart from them")
+    check(todoGroup()?.completed.contains { $0.taskID == "t2" } == true, "their list shows them")
+    let renew = store.tasks.first { $0.title == "Renew passport soon" }!
+    await store.complete(listID: renew.listID, taskID: renew.taskID)
+    check(store.completedTasks.first?.taskID == renew.taskID, "a task completed now comes first")
+    await settle { store.outbox.isEmpty }
+    await store.reopen(store.completedTasks.first { $0.taskID == "t2" }!)
+    await settle { store.outbox.isEmpty }
+    check(store.tasks.contains { $0.taskID == "t2" && $0.completed == nil } && !store.completedTasks.contains { $0.taskID == "t2" },
+          "reopening one moves it back to the open tasks")
+    check(fake.tasks.contains { $0.taskID == "t2" && $0.completed == nil }, "at Google too")
+    var finishedParent = TaskItem(taskID: "p1", listID: todo.id, accountID: "fake", title: "Finished parent", notes: "",
+                                  due: nil, position: "p1", parentID: nil)
+    finishedParent.completed = Date()
+    fake.tasks += [finishedParent, TaskItem(taskID: "p1a", listID: todo.id, accountID: "fake", title: "Open child",
+                                            notes: "", due: nil, position: "p1a", parentID: "p1")]
+    await store.refreshTasks()
+    check(store.completedTasks.contains { $0.taskID == "p1" }, "a completed task with an open subtask shows")
+    check(!store.deletableCompletedTasks.contains { $0.taskID == "p1" },
+          "but isn't offered for deleting, which would take its open subtask along")
+    let deletable = store.deletableCompletedTasks.map(\.taskID)
+    check(!deletable.isEmpty, "the others are (\(deletable.joined(separator: ", ")))")
+    fake.log = []
+    try? await store.deleteCompletedTasks()
+    await settle { store.outbox.isEmpty }
+    check(store.completedTasks.map(\.taskID) == ["p1"], "deleting them leaves only that one")
+    check(Set(fake.log) == Set(deletable.map { "delete task \($0)" }), "and deletes each at Google")
+    check(fake.tasks.contains { $0.taskID == "p1a" }, "the open subtask is still there")
+    await store.refreshTasks()
+    check(store.completedTasks.map(\.taskID) == ["p1"], "the next sync agrees")
+    store.showsCompletedTasks = false
+    check(store.completedTasks.isEmpty && todoGroup()?.completed.isEmpty == true, "turning them off forgets them")
+    fake.tasks.removeAll { $0.taskID == "p1" || $0.taskID == "p1a" }
+    await store.refreshTasks()
+
+    print("Reordering tasks")
+    store.taskSort = .myOrder
+    func topLevel() -> [String] { todoGroup()?.tasks.filter { $0.parentID == nil }.map(\.title) ?? [] }
+    let before = topLevel()
+    print("    before: " + before.joined(separator: ", "))
+    check(before.count >= 3, "the list has a few tasks to reorder")
+    func drag(_ title: String, onto target: String) {
+        guard let group = todoGroup(), let dragged = group.tasks.first(where: { $0.title == title }),
+              let onto = group.tasks.first(where: { $0.title == target }) else { return }
+        store.moveTask(dragged.id, onto: onto, among: group.tasks)
+    }
+    fake.log = []
+    drag(before[2], onto: before[0])
+    await settle { topLevel() != before }
+    check(topLevel() == [before[2], before[0], before[1]] + before.dropFirst(3), "dragging up puts it in the other's place")
+    await settle { store.outbox.isEmpty }
+    await settle()
+    let movedUp = store.tasks.first { $0.title == before[2] }!.taskID
+    check(fake.log.first == "reorder \(movedUp) after nothing", "Google is told to put it first (\(fake.log.first ?? "nothing"))")
+    check(topLevel() == [before[2], before[0], before[1]] + before.dropFirst(3), "the order stays after Google's answer")
+    drag(before[2], onto: before[1])
+    await settle { topLevel().first == before[0] }
+    check(topLevel() == [before[0], before[1], before[2]] + before.dropFirst(3), "dragging down puts it after the other")
+    await settle { store.outbox.isEmpty }
+    await store.refreshTasks()
+    check(topLevel() == [before[0], before[1], before[2]] + before.dropFirst(3), "and Google has the same order")
+    let subtask = store.tasks.first { $0.title == "Socks" }
+    let tripGroup = store.taskGroups.first { $0.tasks.contains { $0.title == "Socks" } }
+    if let subtask, let tripGroup, let pack = tripGroup.tasks.first(where: { $0.title == "Pack" }) {
+        store.moveTask(subtask.id, onto: pack, among: tripGroup.tasks)
+        check(store.outbox.isEmpty, "a subtask can't be dropped among top-level tasks")
+    }
+    let local = [item("a", due: nil), item("b", due: nil), item("c", due: nil), item("b1", due: nil, parent: "b")]
+    let reordered = TaskItem.arranged(TaskItem.reordered(local, moving: "a", in: "fake/todo", after: "c"), by: .myOrder)
+    check(reordered.map(\.taskID) == ["b", "b1", "c", "a"], "a reordered parent keeps its subtask")
+    store.taskSort = .dueDate
+
+    print("Notes from Google Calendar's HTML")
+    check(HTMLText.plain("Plain <3 and a < b\nsecond line") == "Plain <3 and a < b\nsecond line", "plain text stays as it is")
+    check(HTMLText.plain("Line one<br>Line two<br/><br>Next<p>Para</p>") == "Line one\nLine two\n\nNext\nPara",
+          "breaks and paragraphs become new lines")
+    check(HTMLText.plain("<p>One</p><p>Two</p>") == "One\n\nTwo", "with a blank line between paragraphs")
+    check(HTMLText.plain(#"Join: <a href="https://www.google.com/url?q=https://zoom.us/j/1&amp;sa=D">https://zoom.us/j/1</a>"#)
+          == "Join: https://zoom.us/j/1", "a link showing its address keeps it, without Google's redirect")
+    check(HTMLText.plain(#"See <a href="https://example.org/doc" target="_blank">the <b>agenda</b></a> &amp; notes"#)
+          == "See the agenda (https://example.org/doc) & notes", "a named link keeps its address after its name")
+    check(HTMLText.plain("<ul><li>One</li><li>Two</li></ul>") == "• One\n• Two", "list items get bullets")
+    check(HTMLText.plain("<b>Bold</b> &lt;tag&gt; &amp;lt; &#8364;") == "Bold <tag> &lt; €", "entities are decoded once")
+    var htmlEvent = timed("html", days: 1)
+    htmlEvent = CalendarEvent(eventID: "h", calendarID: "c", accountID: "a", title: "Call", start: htmlEvent.start,
+                              end: htmlEvent.end, isAllDay: false, location: "", notes: "Agenda<br><b>Bring</b> notes",
+                              color: nil, canEdit: true, declined: false, link: nil, meetingURL: nil,
+                              recurringEventID: nil, reminderMinutes: [])
+    let htmlDraft = EventDraft(htmlEvent)
+    check(htmlDraft.notes == "Agenda\nBring notes", "an event's HTML notes open as text")
+    check(htmlDraft.original?.notes == htmlDraft.notes, "and count as unchanged, so saving leaves them as they are at Google")
 
     print(failures == 0 ? "\nAll checks passed." : "\n\(failures) check(s) failed.")
 }
@@ -403,7 +528,9 @@ import AppKit
         try await base.fetchEvents(in: calendars, from: start, to: end)
     }
     func fetchTaskLists() async throws -> [TaskListInfo] { try await base.fetchTaskLists() }
-    func fetchTasks(in lists: [TaskListInfo]) async throws -> [TaskItem] { try await base.fetchTasks(in: lists) }
+    func fetchTasks(in lists: [TaskListInfo], includeCompleted: Bool) async throws -> [TaskItem] {
+        try await base.fetchTasks(in: lists, includeCompleted: includeCompleted)
+    }
     func save(_ draft: EventDraft, in calendar: CalendarInfo, home: CalendarInfo, scope: EditScope) async throws {
         try once()
         try await base.save(draft, in: calendar, home: home, scope: scope)
@@ -431,6 +558,10 @@ import AppKit
     func deleteTask(_ taskID: String, in list: TaskListInfo) async throws {
         try once()
         try await base.deleteTask(taskID, in: list)
+    }
+    func reorderTask(_ taskID: String, parentID: String?, after previousID: String?, in list: TaskListInfo) async throws {
+        try once()
+        try await base.reorderTask(taskID, parentID: parentID, after: previousID, in: list)
     }
 }
 

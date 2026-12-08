@@ -38,6 +38,8 @@ struct RootView: View {
     @ViewState private var route: Route = .agenda
     /// Counts openings of the panel, so its height is fitted to the screen it opened on.
     @ViewState private var openings = 0
+    /// The page shown would lose something if it went (see `UnsavedChangesKey`).
+    @ViewState private var hasUnsavedChanges = false
 
     var body: some View {
         Group {
@@ -61,10 +63,14 @@ struct RootView: View {
             }
         }
         .frame(width: Layout.Popover.width, height: fittedHeight)
-        .background(PanelTopAnchor(height: fittedHeight) {
+        .background(PanelTopAnchor(height: fittedHeight, onOpen: {
             openings += 1
             Task { await store.refreshOnOpen() }
-        })
+        }, onClose: {
+            // Opens on the list again next time, unless that would lose an edit
+            if route != .agenda && !hasUnsavedChanges { route = .agenda }
+        }))
+        .onPreferenceChange(UnsavedChangesKey.self) { hasUnsavedChanges = $0 }
         .environment(\.rowDensity, store.density)
         .environment(\.textSizes, store.textSizes)
         // Loading and clearing data when accounts come and go is the store's job
@@ -77,6 +83,16 @@ struct RootView: View {
     }
 }
 
+/// Set by a page that would lose something if the panel went back to the list: an editor with
+/// changes not saved yet, or Settings while signing in is under way.
+struct UnsavedChangesKey: PreferenceKey {
+    static let defaultValue = false
+
+    static func reduce(value: inout Bool, nextValue: () -> Bool) {
+        value = value || nextValue()
+    }
+}
+
 /// Keeps the menu bar panel hanging from the menu bar at the chosen height. The panel window
 /// doesn't reliably follow its content's height (SwiftUI then centres the content, leaving a gap
 /// at the top), and when it does resize, AppKit keeps the bottom edge in place. So this sets the
@@ -85,17 +101,21 @@ struct PanelTopAnchor: NSViewRepresentable {
     let height: CGFloat
     /// Called each time the panel opens.
     let onOpen: () -> Void
+    /// Called each time it closes.
+    let onClose: () -> Void
 
     func makeNSView(context: Context) -> NSView { AnchorView() }
 
     func updateNSView(_ nsView: NSView, context: Context) {
         guard let view = nsView as? AnchorView else { return }
         view.onOpen = onOpen
+        view.onClose = onClose
         view.apply(height: height)
     }
 
     final class AnchorView: NSView {
         var onOpen: (() -> Void)?
+        var onClose: (() -> Void)?
         /// Top edge of the panel as macOS places it when it opens (right under the menu bar).
         private var top: CGFloat?
         private var height: CGFloat?
@@ -134,6 +154,12 @@ struct PanelTopAnchor: NSViewRepresentable {
                                                 queue: .main) { [weak self, weak window] _ in
                 guard let window else { return }
                 self?.opened(window)
+            })
+            // The panel closes as soon as it stops being the key window (a click elsewhere,
+            // another app, a link opened in the browser)
+            observers.append(center.addObserver(forName: NSWindow.didResignKeyNotification, object: window,
+                                                queue: .main) { [weak self] _ in
+                self?.onClose?()
             })
             observers.append(center.addObserver(forName: NSWindow.didResizeNotification, object: window,
                                                 queue: .main) { [weak self] _ in

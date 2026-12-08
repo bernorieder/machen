@@ -49,6 +49,82 @@ enum MeetingLink {
     }
 }
 
+/// Google Calendar keeps descriptions written in its web app, and many invitations, as HTML.
+/// machen edits notes as plain text, so these are turned into readable text first.
+enum HTMLText {
+    private static func regex(_ pattern: String) -> NSRegularExpression {
+        try! NSRegularExpression(pattern: pattern, options: [.caseInsensitive, .dotMatchesLineSeparators])
+    }
+
+    /// Tags that mark a text as HTML. A lone "<" or "a < b" in plain text doesn't count.
+    private static let markup = regex(#"<(br|p|div|span|a|b|i|u|strong|em|ul|ol|li|font|h[1-6]|table|tr|td|html|body)\b[^>]*>|</(p|div|span|a|b|i|u|strong|em|ul|ol|li|font|h[1-6]|table|tr|td)>"#)
+    private static let anchor = regex(#"<a\b[^>]*?href\s*=\s*["']([^"']*)["'][^>]*>(.*?)</a>"#)
+    /// A paragraph starts and ends with a new line, which leaves a blank line between two.
+    private static let lineBreak = regex(#"<br\s*/?>|<p\b[^>]*>|</(p|div|li|h[1-6]|tr)>"#)
+    private static let listItem = regex(#"<li\b[^>]*>"#)
+    private static let tag = regex(#"<[^>]+>"#)
+    private static let numericEntity = regex(#"&#(x?)([0-9a-f]+);"#)
+    private static let blankLines = regex(#"\n[ \t]*\n(?:[ \t]*\n)+"#)
+    /// &amp; comes last, so "&amp;lt;" turns into "&lt;" and not "<".
+    private static let namedEntities = [("&nbsp;", " "), ("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""),
+                                        ("&apos;", "'"), ("&amp;", "&")]
+
+    static func isHTML(_ text: String) -> Bool {
+        markup.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
+    }
+
+    /// The text without its markup: line breaks and paragraphs become new lines, list items get a
+    /// bullet, and a link keeps its address after its text unless the text is an address itself.
+    /// Plain text comes back unchanged.
+    static func plain(_ text: String) -> String {
+        guard isHTML(text) else { return text }
+        var s = replacing(anchor, in: text) { groups in
+            let href = decodeEntities(groups[1]), label = decodeEntities(strip(groups[2]))
+            let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { return href }
+            // Google wraps links in a redirect, but shows the real address as the text
+            if trimmed.contains("://") || trimmed.hasPrefix("www.") || href.isEmpty || href.hasPrefix("mailto:") {
+                return trimmed
+            }
+            return "\(trimmed) (\(href))"
+        }
+        s = lineBreak.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "\n")
+        s = listItem.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "• ")
+        s = decodeEntities(strip(s))
+        s = blankLines.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "\n\n")
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func strip(_ s: String) -> String {
+        tag.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "")
+    }
+
+    private static func decodeEntities(_ s: String) -> String {
+        var s = replacing(numericEntity, in: s) { groups in
+            let value = UInt32(groups[2], radix: groups[1].isEmpty ? 10 : 16)
+            return value.flatMap(Unicode.Scalar.init).map { String(Character($0)) } ?? ""
+        }
+        for (entity, character) in namedEntities {
+            s = s.replacingOccurrences(of: entity, with: character, options: .caseInsensitive)
+        }
+        return s
+    }
+
+    /// `s` with each match of `regex` replaced by what `make` returns for its capture groups
+    /// (group 0 is the whole match; a group that didn't take part is empty).
+    private static func replacing(_ regex: NSRegularExpression, in s: String, with make: ([String]) -> String) -> String {
+        var result = ""
+        var rest = s.startIndex
+        for match in regex.matches(in: s, range: NSRange(s.startIndex..., in: s)) {
+            guard let whole = Range(match.range, in: s) else { continue }
+            let groups = (0..<match.numberOfRanges).map { i in Range(match.range(at: i), in: s).map { String(s[$0]) } ?? "" }
+            result += s[rest..<whole.lowerBound] + make(groups)
+            rest = whole.upperBound
+        }
+        return result + s[rest...]
+    }
+}
+
 // MARK: - Events and tasks
 
 struct CalendarEvent: Identifiable, Hashable, Codable {
@@ -132,22 +208,27 @@ struct TaskItem: Identifiable, Hashable, Codable {
     let title: String
     let notes: String
     let due: Date?
-    let position: String
+    /// Google's order among the tasks with the same parent: strings of digits that sort as text.
+    /// A new task made in machen has "" until Google has it, which sorts first, where Google puts it.
+    var position: String
     /// For a subtask: its parent's `taskID`.
     let parentID: String?
     /// Set by `arranged` when the task is shown indented below its parent.
     var isSubtask = false
+    /// When it was completed; nil while it's open.
+    var completed: Date? = nil
 
     var id: String { listID + "/" + taskID }
     private var parentKey: String? { parentID.map { listID + "/" + $0 } }
 
-    /// Top-level tasks in `order`, each followed by its subtasks in Google's own order.
-    /// A subtask whose parent isn't among `items` is treated as top-level.
-    static func arranged(_ items: [TaskItem]) -> [TaskItem] {
+    /// Top-level tasks sorted by due date or in Google's order, each followed by its subtasks in
+    /// Google's order. A subtask whose parent isn't among `items` is treated as top-level.
+    static func arranged(_ items: [TaskItem], by sort: TaskSort = .dueDate) -> [TaskItem] {
         let ids = Set(items.map(\.id))
         let hasParent = { (t: TaskItem) in t.parentKey.map(ids.contains) ?? false }
         let children = Dictionary(grouping: items.filter(hasParent)) { $0.parentKey! }
-        return items.filter { !hasParent($0) }.sorted(by: order).flatMap { item in
+        let roots = items.filter { !hasParent($0) }
+        return roots.sorted(by: sort == .dueDate ? order : { $0.position < $1.position }).flatMap { item in
             // It may have been a subtask in an earlier arrangement, before its parent went
             var root = item
             root.isSubtask = false
@@ -188,6 +269,28 @@ struct TaskItem: Identifiable, Hashable, Codable {
         case (.some, nil): return true
         case (nil, .some): return false
         default: return a.position < b.position
+        }
+    }
+
+    /// `tasks` with one task moved among the tasks that share its list and parent, to just after
+    /// `previousID` (or first, when nil), as Google's move does. Those tasks get new positions in
+    /// their new order; Google's own replace them at the next sync.
+    static func reordered(_ tasks: [TaskItem], moving taskID: String, in listID: String,
+                          after previousID: String?) -> [TaskItem] {
+        guard let moving = tasks.first(where: { $0.listID == listID && $0.taskID == taskID }) else { return tasks }
+        let isSibling = { (t: TaskItem) in t.listID == listID && t.parentID == moving.parentID }
+        var order = tasks.filter(isSibling).sorted { $0.position < $1.position }.map(\.taskID)
+        order.removeAll { $0 == taskID }
+        let index = previousID.flatMap { order.firstIndex(of: $0) }.map { $0 + 1 } ?? 0
+        // A previous task that isn't there any more: leave the order as it is
+        if previousID != nil && index == 0 { return tasks }
+        order.insert(taskID, at: index)
+        let rank = Dictionary(order.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
+        return tasks.map { t in
+            guard isSibling(t), let r = rank[t.taskID] else { return t }
+            var copy = t
+            copy.position = String(format: "%020d", (r + 1) * 1000)
+            return copy
         }
     }
 }
@@ -261,7 +364,8 @@ struct EventDraft: Equatable, Codable {
         start = e.start
         end = e.isAllDay ? max(e.start, e.end.adding(days: -1)) : e.end
         location = e.location
-        notes = e.notes
+        // Left as it is at Google unless it's edited, which saves it as plain text
+        notes = HTMLText.plain(e.notes)
         original = values
     }
 }

@@ -16,7 +16,7 @@ machen is a SwiftUI menu bar app (`MenuBarExtra` in window style) that talks dir
 | `Outbox.swift` | Edits waiting for Google (`PendingChange`): how each shows in the list before Google has it, and the ids Google gives to tasks and lists created offline |
 | `Accounts.swift` | The `Account` protocol the store works with, and the list of connected accounts, kept in the Keychain |
 | `GoogleAccount.swift` | A Google account: its tokens, Google's API types, loading calendars, events, lists and tasks, and edits |
-| `Models.swift` | Calendars, events, lists and tasks as machen shows them, edit drafts, ordering rules, meeting-link detection, series shifting |
+| `Models.swift` | Calendars, events, lists and tasks as machen shows them, edit drafts, ordering rules, meeting-link detection, series shifting, turning HTML notes into text |
 | `Notifications.swift` | Turning reminders into Mac notifications, and the Join action |
 | `GoogleAuth.swift` | Google sign-in (OAuth 2.0 with PKCE and a loopback redirect) and token refresh |
 | `GoogleAPI.swift` | Authorized JSON requests, URL building and Google's date formats |
@@ -80,7 +80,13 @@ The intervals are in the `Sync` enum in `Store.swift`.
 
 ### Tasks
 
-Tasks are loaded per list with `showCompleted=false`. Within a list, top-level tasks are sorted by due date, with undated ones last, then by Google's own order; subtasks follow their parent in Google's order. With the **Due date only** filter, an undated parent stays visible if one of its subtasks has a date. **Due today** works the same way, and includes overdue tasks.
+Tasks are loaded per list with `showCompleted=false`, unless completed tasks are shown (below). Within a list, top-level tasks are sorted by due date, with undated ones last, then by Google's own order; subtasks follow their parent in Google's order. With the **Due date only** filter, an undated parent stays visible if one of its subtasks has a date. **Due today** works the same way, and includes overdue tasks.
+
+**My order** sorts top-level tasks by Google's `position` alone, which is the order Google Tasks shows under **My order**. Dragging a task onto another puts it in that task's place, among the tasks with the same parent only: it's sent as a `move` with `parent` and `previous` (the task it now follows, or none for the top). A subtask dropped among top-level tasks, or the other way round, is ignored. The new order shows at once by renumbering the siblings' positions locally; the next load brings Google's own positions.
+
+**Show completed tasks** loads each list with `showCompleted=true` and `showHidden=true`. Tasks completed in Google's own apps are hidden, not just completed, so without `showHidden` they would be missing. Completed tasks are kept apart from open ones (`Store.completedTasks`, newest first) and shown flat, without their parent, under each list's **Completed** row. Clicking the circle sends the task as not completed again (`status: needsAction`). With **Due today**, only completed tasks that were due today are shown.
+
+**Deleting completed tasks** deletes them one by one, because Google's `clear` only hides them. A completed task with open subtasks is kept, since deleting it would delete them too. It's one queued change per account, so it survives going offline, and tasks that are gone already count as done.
 
 Moving a task to another list takes its open subtasks along. Google doesn't say whether subtasks follow their task, so machen moves them first, then the task, then puts them back under it in their order. Google doesn't move repeating tasks between lists, or tasks between accounts.
 
@@ -150,6 +156,14 @@ In the list, the **Join** button is greyed out until 5 minutes before the start,
 ## The panel
 
 macOS doesn't reliably resize a menu bar panel when its content changes height, and when it does, it keeps the bottom edge in place. `PanelTopAnchor` in `App.swift` sets the window's frame itself: the chosen height, with the top edge where macOS put it under the menu bar.
+
+When the panel closes (its window stops being the key window), it goes back to the list, unless an editor has unsaved changes or a sign-in is under way. The editors report unsaved changes to `RootView` through a preference key (`UnsavedChangesKey`), by comparing their draft with the original.
+
+## Notes
+
+Notes are edited in an `NSTextView` (`NotesTextView` in `Editors.swift`), so they can have several lines, are left-aligned, and grow with their text up to a maximum height. Links are found with `NSDataDetector` as you type and can be clicked; Return inserts a line break and Tab moves to the next field. Notes are saved as plain text.
+
+Google Calendar stores an event's description as HTML when it was written there. machen turns it into text (`HTMLText` in `Models.swift`): line breaks and paragraphs become new lines, list items get a bullet, a link keeps its address, and entities are decoded. The text is compared with what the editor opened with, so an unedited description isn't sent back, and Google's formatting stays. Editing it replaces it with plain text.
 
 ## Settings storage
 

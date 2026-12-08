@@ -81,6 +81,19 @@ struct AgendaView: View {
                                         subtaskCount: task.isSubtask ? 0 : group.subtaskCounts[task.taskID] ?? 0,
                                         subtasksCollapsed: store.subtasksCollapsed(task),
                                         onToggleSubtasks: { withAnimation(.easeOut(duration: 0.15)) { store.toggleSubtasks(task) } })
+                                    .modifier(TaskReorder(task: task, enabled: store.taskSort == .myOrder,
+                                                          onDrop: { store.moveTask($0, onto: task, among: group.tasks) },
+                                                          onMove: { move(task, by: $0, in: group) }))
+                            }
+                            if !group.isCollapsed && !group.completed.isEmpty {
+                                CompletedHeader(count: group.completed.count, shown: group.completedShown) {
+                                    withAnimation(.easeOut(duration: 0.15)) { store.toggleCompletedShown(group.list) }
+                                }
+                                if group.completedShown {
+                                    ForEach(group.completed) { task in
+                                        CompletedTaskRow(task: task, color: group.color)
+                                    }
+                                }
                             }
                         }
                     }
@@ -163,6 +176,16 @@ struct AgendaView: View {
         if cal.isDateInTomorrow(day) { return "Tomorrow" }
         if cal.isDateInYesterday(day) { return "Yesterday" }
         return day.formatted(.dateTime.weekday(.wide).month(.abbreviated).day())
+    }
+
+    /// Moves a task one place up (-1) or down (1) among those shown with the same parent, for
+    /// VoiceOver, which can't drag.
+    private func move(_ task: TaskItem, by delta: Int, in group: TaskGroup) {
+        let siblings = group.tasks.filter { $0.parentID == task.parentID }
+        guard let index = siblings.firstIndex(where: { $0.id == task.id }), siblings.indices.contains(index + delta) else {
+            return
+        }
+        store.moveTask(task.id, onto: siblings[index + delta], among: group.tasks)
     }
 
     private func open(_ event: CalendarEvent) {
@@ -381,6 +404,129 @@ struct TaskRow: View {
             ? .dateTime.weekday(.abbreviated).month(.abbreviated).day()
             : .dateTime.month(.abbreviated).day().year()
         return (due.formatted(format), .secondary)
+    }
+}
+
+/// In My order, a task can be dragged onto another of its list with the same parent to take its
+/// place, as calendars and lists are in Settings.
+struct TaskReorder: ViewModifier {
+    let task: TaskItem
+    let enabled: Bool
+    /// Called with the id of the task dropped on this one.
+    let onDrop: (String) -> Void
+    /// Moves it one place up (-1) or down (1).
+    let onMove: (Int) -> Void
+    @ViewState private var isTargeted = false
+
+    func body(content: Content) -> some View {
+        if enabled {
+            content
+                .draggable(task.id)
+                .dropDestination(for: String.self) { items, _ in
+                    guard let dragged = items.first, dragged != task.id else { return false }
+                    onDrop(dragged)
+                    return true
+                } isTargeted: { isTargeted = $0 }
+                .background(
+                    RoundedRectangle(cornerRadius: Layout.Row.hoverCornerRadius)
+                        .fill(Color.accentColor.opacity(isTargeted ? 0.18 : 0))
+                )
+                .accessibilityActions {
+                    Button("Move up") { onMove(-1) }
+                    Button("Move down") { onMove(1) }
+                }
+        } else {
+            content
+        }
+    }
+}
+
+/// "Completed 12 ›" under a list's open tasks; a click shows or hides its completed tasks.
+struct CompletedHeader: View {
+    @Environment(\.textSizes) private var sizes
+    let count: Int
+    let shown: Bool
+    let onToggle: () -> Void
+
+    var body: some View {
+        Button(action: onToggle) {
+            HStack(spacing: Layout.Disclosure.countGap) {
+                Text("Completed").font(sizes.detail.font(Layout.Text.detail, weight: .medium))
+                DisclosureLabel(count: count, collapsed: !shown, size: sizes.detail)
+            }
+            .foregroundStyle(.secondary)
+            .padding(.leading, Layout.Bar.textInset + Layout.Row.horizontalPadding)
+            .padding(.vertical, Layout.EmptyRow.verticalPadding)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(shown ? "Hide completed tasks" : "Show completed tasks")
+        .accessibilityLabel(shown ? "Hide \(count) completed tasks" : "Show \(count) completed tasks")
+    }
+}
+
+/// A completed task, struck through, with when it was completed. Clicking its check mark reopens it.
+struct CompletedTaskRow: View {
+    @EnvironmentObject private var store: Store
+    @Environment(\.rowDensity) private var density
+    @Environment(\.textSizes) private var sizes
+    let task: TaskItem
+    let color: Color
+    @ViewState private var reopening = false
+
+    private var title: String { task.title.isEmpty ? "(No title)" : task.title }
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: Layout.Task.checkboxGap) {
+            Button {
+                guard !reopening else { return }
+                reopening = true
+                Task {
+                    try? await Task.sleep(for: .milliseconds(350))
+                    await store.reopen(task)
+                }
+            } label: {
+                Image(systemName: reopening ? "circle" : "checkmark.circle.fill")
+                    .font(.system(size: sizes.name.points(Layout.Text.taskCheckbox)))
+                    .foregroundStyle(Color.secondary)
+            }
+            .buttonStyle(.plain)
+            .help("Mark not completed")
+            .accessibilityLabel("Reopen “\(title)”")
+
+            VStack(alignment: .leading, spacing: density.lineGap) {
+                Text(title)
+                    .font(sizes.name.font(Layout.Text.itemName))
+                    .strikethrough(!reopening)
+                    .lineLimit(2)
+                if let completed = task.completed, completed > .distantPast {
+                    Text(Self.completedLabel(completed))
+                        .font(sizes.detail.font(Layout.Text.detail))
+                }
+            }
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.leading, Layout.Bar.textInset)
+        .overlay(alignment: .leading) {
+            RoundedRectangle(cornerRadius: Layout.Bar.cornerRadius)
+                .fill(color.opacity(Layout.Bar.subtaskOpacity))
+                .frame(width: Layout.Bar.width)
+        }
+        .modifier(RowChrome())
+    }
+
+    /// "Completed today", "Completed yesterday" or "Completed Tue, Dec 2".
+    static func completedLabel(_ date: Date) -> String {
+        let cal = Calendar.current
+        if cal.isDateInToday(date) { return "Completed today" }
+        if cal.isDateInYesterday(date) { return "Completed yesterday" }
+        let sameYear = cal.component(.year, from: date) == cal.component(.year, from: Date())
+        let format: Date.FormatStyle = sameYear
+            ? .dateTime.weekday(.abbreviated).month(.abbreviated).day()
+            : .dateTime.month(.abbreviated).day().year()
+        return "Completed " + date.formatted(format)
     }
 }
 

@@ -120,6 +120,8 @@ struct GTask: Decodable {
     let notes: String?
     let due: String?
     let status: String?
+    /// When it was completed, for a completed task.
+    let completed: String?
     let parent: String?
     let position: String?
     let deleted: Bool?
@@ -325,10 +327,10 @@ final class GoogleAccount: Account {
         return result
     }
 
-    func fetchTasks(in lists: [TaskListInfo]) async throws -> [TaskItem] {
+    func fetchTasks(in lists: [TaskListInfo], includeCompleted: Bool) async throws -> [TaskItem] {
         try await withThrowingTaskGroup(of: [TaskItem].self) { group in
             for list in lists {
-                group.addTask { try await self.fetchTasks(in: list) }
+                group.addTask { try await self.fetchTasks(in: list, includeCompleted: includeCompleted) }
             }
             var all: [TaskItem] = []
             for try await items in group { all += items }
@@ -336,18 +338,25 @@ final class GoogleAccount: Account {
         }
     }
 
-    private func fetchTasks(in list: TaskListInfo) async throws -> [TaskItem] {
+    /// Tasks completed in Google's own apps are "hidden" right away, so seeing completed tasks
+    /// takes hidden ones too. (Clearing completed tasks hides them as well, which is why machen
+    /// deletes them instead.)
+    private func fetchTasks(in list: TaskListInfo, includeCompleted: Bool) async throws -> [TaskItem] {
         var result: [TaskItem] = []
         var token: String?
+        let completed = includeCompleted ? "true" : "false"
         repeat {
             let page: TasksResponse = try await api.get(Endpoint.tasks(
                 "lists", list.remoteID, "tasks",
-                query: ["showCompleted": "false", "showHidden": "false", "maxResults": "100", "pageToken": token]))
+                query: ["showCompleted": completed, "showHidden": completed, "maxResults": "100", "pageToken": token]))
             result += (page.items ?? [])
-                .filter { $0.status != "completed" && $0.deleted != true }
+                .filter { (includeCompleted || $0.status != "completed") && $0.deleted != true }
                 .map { t in
-                    TaskItem(taskID: t.id, listID: list.id, accountID: id, title: t.title ?? "", notes: t.notes ?? "",
-                             due: t.due.flatMap(GDate.parseDay), position: t.position ?? "", parentID: t.parent)
+                    // A completed task without a time (unlikely) still counts as completed
+                    let done = t.status == "completed" ? t.completed.flatMap(GDate.parseDateTime) ?? .distantPast : nil
+                    return TaskItem(taskID: t.id, listID: list.id, accountID: id, title: t.title ?? "", notes: t.notes ?? "",
+                                    due: t.due.flatMap(GDate.parseDay), position: t.position ?? "", parentID: t.parent,
+                                    completed: done)
                 }
             token = page.nextPageToken
         } while token != nil
@@ -479,5 +488,10 @@ final class GoogleAccount: Account {
 
     func deleteTask(_ taskID: String, in list: TaskListInfo) async throws {
         try await api.send("DELETE", Endpoint.tasks("lists", list.remoteID, "tasks", taskID))
+    }
+
+    func reorderTask(_ taskID: String, parentID: String?, after previousID: String?, in list: TaskListInfo) async throws {
+        // Without a parent, Google makes it a top-level task
+        _ = try await move(taskID, in: list, query: ["parent": parentID, "previous": previousID])
     }
 }

@@ -160,12 +160,14 @@ enum TaskFilter: String, CaseIterable, Identifiable {
         }
     }
 
-    /// Whether the filter keeps `task`. Due today includes overdue tasks, which are still to do.
+    /// Whether the filter keeps `task`. Due today includes overdue open tasks, which are still to
+    /// do; of completed tasks it keeps those that were due today.
     func includes(_ task: TaskItem, today: Date) -> Bool {
         switch self {
         case .all: true
         case .dueOnly: task.due != nil
-        case .dueToday: task.due.map { $0 < today.adding(days: 1) } ?? false
+        case .dueToday:
+            task.due.map { $0 < today.adding(days: 1) && (task.completed == nil || $0 >= today) } ?? false
         }
     }
 
@@ -173,6 +175,23 @@ enum TaskFilter: String, CaseIterable, Identifiable {
     var next: TaskFilter {
         let all = Self.allCases
         return all[(all.firstIndex(of: self)! + 1) % all.count]
+    }
+}
+
+/// The order of the tasks in each list, chosen in Settings → General. Subtasks are always in
+/// their own order under their task.
+enum TaskSort: String, CaseIterable, Identifiable {
+    /// By due date, undated tasks last.
+    case dueDate
+    /// The order dragged into place, in machen or in Google Tasks ("My order" there).
+    case myOrder
+
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .dueDate: "Due date"
+        case .myOrder: "My order"
+        }
     }
 }
 

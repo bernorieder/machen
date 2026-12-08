@@ -15,8 +15,9 @@ protocol Account: AnyObject {
     /// Events of `calendars` (all of this account) between `start` and `end`, in any order.
     func fetchEvents(in calendars: [CalendarInfo], from start: Date, to end: Date) async throws -> [CalendarEvent]
     func fetchTaskLists() async throws -> [TaskListInfo]
-    /// Open tasks of `lists` (all of this account), in any order.
-    func fetchTasks(in lists: [TaskListInfo]) async throws -> [TaskItem]
+    /// Open tasks of `lists` (all of this account), in any order, and with `includeCompleted` the
+    /// completed ones too (with their `completed` time).
+    func fetchTasks(in lists: [TaskListInfo], includeCompleted: Bool) async throws -> [TaskItem]
 
     /// Saves a new or edited event in `calendar`. An existing event lives in `home`, and moves
     /// to `calendar` when that differs. With `.allEvents`, an occurrence's series is edited.
@@ -31,6 +32,9 @@ protocol Account: AnyObject {
     func createTaskList(titled title: String) async throws -> TaskListInfo
     func setCompleted(_ completed: Bool, taskIDs: [String], in list: TaskListInfo) async throws
     func deleteTask(_ taskID: String, in list: TaskListInfo) async throws
+    /// Moves a task of `list` to just after `previousID` among the tasks with the same parent
+    /// (`parentID`, nil for top-level tasks), or first when `previousID` is nil.
+    func reorderTask(_ taskID: String, parentID: String?, after previousID: String?, in list: TaskListInfo) async throws
 }
 
 /// A connected account as Settings and the store see it.
